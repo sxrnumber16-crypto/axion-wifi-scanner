@@ -40,7 +40,7 @@ size_t   pcapLen = 0;
 char   postBuf[512];
 size_t postPos = 0;
 
-// ============ ফরওয়ার্ড ডিক্লেয়ারেশন (FIX) ============
+// ============ ফরওয়ার্ড ডিক্লেয়ারেশন ============
 void snifferCb(uint8_t* buf, uint16_t len);
 void enableSniffer();
 void disableSniffer();
@@ -64,7 +64,7 @@ const char INDEX_HTML[] = R"rawliteral(
  button{background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:8px 14px;
         margin:3px;border-radius:6px;cursor:pointer;font-family:inherit}
  button:hover{background:#30363d}
- .ok{color:#3fb950}.warn{color:#d29922}
+ .ok{color:#3fb950}.warn{color:#d29922}.err{color:#f85149}
  table{width:100%;border-collapse:collapse;margin-top:10px}
  th,td{border:1px solid #30363d;padding:6px;font-size:13px;text-align:left}
  th{background:#161b22}
@@ -73,7 +73,7 @@ const char INDEX_HTML[] = R"rawliteral(
 </style></head><body>
 <h1>AXION &middot; ESP8266 Toolkit</h1>
 <div>
- <button onclick="scan()">Scan APs</button>
+ <button id="btnScan" onclick="scan()">Scan APs</button>
  <button onclick="toggle('beacon',true)">Beacon ON</button>
  <button onclick="toggle('beacon',false)">Beacon OFF</button>
  <button onclick="toggle('probe',true)">Probe ON</button>
@@ -88,27 +88,47 @@ const char INDEX_HTML[] = R"rawliteral(
 <div id="status">ready</div>
 <script>
 async function scan(){
-  log('scanning...');
-  const r=await fetch('/api/scan'); const j=await r.json();
-  const tb=document.querySelector('#aps tbody'); tb.innerHTML='';
-  j.aps.forEach(a=>{
-    const tr=document.createElement('tr');
-    tr.innerHTML=`<td>${a.ssid||'(hidden)'}</td><td>${a.bssid}</td>
-      <td>${a.ch}</td><td>${a.rssi}</td>
-      <td>
-        <button onclick="startCapture('${a.bssid}',${a.ch})">Capture HS</button>
-        <button onclick="startDeauth('${a.bssid}',${a.ch})">Deauth</button>
-      </td>`;
-    tb.appendChild(tr);
-  });
-  log(`found ${j.aps.length} APs`);
+  const btn = document.getElementById('btnScan');
+  btn.disabled = true;
+  log('Scanning... Please wait 5-10 seconds.');
+  
+  try {
+    const r = await fetch('/api/scan');
+    if(!r.ok) throw new Error("HTTP error " + r.status);
+    
+    const j = await r.json();
+    const tb=document.querySelector('#aps tbody'); 
+    tb.innerHTML='';
+    
+    if(j.aps.length === 0) {
+      log('No APs found. Check if 2.4GHz is enabled.');
+    } else {
+      j.aps.forEach(a=>{
+        const tr=document.createElement('tr');
+        tr.innerHTML=`<td>${a.ssid||'(hidden)'}</td><td>${a.bssid}</td>
+          <td>${a.ch}</td><td>${a.rssi}</td>
+          <td>
+            <button onclick="startCapture('${a.bssid}',${a.ch})">Capture</button>
+            <button onclick="startDeauth('${a.bssid}',${a.ch})">Deauth</button>
+          </td>`;
+        tb.appendChild(tr);
+      });
+      log(`Found ${j.aps.length} APs`);
+    }
+  } catch(e) {
+    log('Scan error: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
 }
+
 async function toggle(type,on){
   await fetch('/api/toggle',{method:'POST',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({type,on})});
   log(`${type} ${on?'ON':'OFF'}`);
 }
+
 async function startDeauth(bssid,ch){
   await fetch('/api/capture',{method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -116,6 +136,7 @@ async function startDeauth(bssid,ch){
   await toggle('deauth',true);
   log(`deauth -> ${bssid}`);
 }
+
 async function startCapture(bssid,ch){
   await fetch('/api/capture',{method:'POST',
     headers:{'Content-Type':'application/json'},
@@ -123,20 +144,30 @@ async function startCapture(bssid,ch){
   log(`capture started on ${bssid} (ch ${ch})`);
   poll();
 }
+
 async function stopCapture(){
   await fetch('/api/capture',{method:'POST',
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({start:false})});
   log('capture stopped');
 }
-async function downloadPcap(){ window.location='/api/download'; }
-async function clearPcap(){ await fetch('/api/clear',{method:'POST'}); log('cleared'); }
+
+async function downloadPcap(){ 
+  window.location='/api/download'; 
+}
+
+async function clearPcap(){ 
+  await fetch('/api/clear',{method:'POST'}); 
+  log('cleared'); 
+}
+
 let pollTimer=null;
 function poll(){
   if(pollTimer) clearInterval(pollTimer);
   pollTimer=setInterval(async ()=>{
     try{
-      const r=await fetch('/api/status'); const s=await r.json();
+      const r=await fetch('/api/status'); 
+      const s=await r.json();
       document.getElementById('status').innerHTML=
         `capture:${s.capture}  deauth:${s.deauth}  beacon:${s.beacon}  probe:${s.probe}\n`+
         `sniffer:${s.sniffer}  packets:${s.packets}  EAPOL:${s.eapol}  bytes:${s.bytes}\n`+
@@ -145,9 +176,13 @@ function poll(){
     }catch(e){}
   },1500);
 }
-function log(m){
+
+function log(m, cls){
   const el=document.getElementById('status');
-  el.innerHTML=`[${new Date().toLocaleTimeString()}] ${m}\n`+el.innerHTML;
+  const span = document.createElement('div');
+  if(cls) span.className = cls;
+  span.innerHTML=`[${new Date().toLocaleTimeString()}] ${m}`;
+  el.insertBefore(span, el.firstChild);
 }
 </script></body></html>
 )rawliteral";
@@ -158,14 +193,13 @@ void enableSniffer(){
   wifi_set_promiscuous_rx_cb(snifferCb);
   wifi_promiscuous_enable(1);
   snifferRunning = true;
-  Serial.println("[sniffer] ON");
 }
+
 void disableSniffer(){
   if(!snifferRunning) return;
   wifi_promiscuous_enable(0);
   wifi_set_promiscuous_rx_cb(nullptr);
   snifferRunning = false;
-  Serial.println("[sniffer] OFF");
 }
 
 // ============ PCAP ============
@@ -179,6 +213,7 @@ void writePcapHeader() {
   memcpy(pcapBuf, &hdr, sizeof(hdr));
   pcapLen = sizeof(hdr);
 }
+
 void writePcapPacket(const uint8_t* data, uint16_t len) {
   if(!pcapBuf) return;
   if(pcapLen + 16 + len > PCAP_MAX) return;
@@ -315,10 +350,12 @@ void setupWeb(){
 
   server.on("/api/scan", HTTP_GET, [](AsyncWebServerRequest* r){
     bool wasSniffing = snifferRunning;
-    if(wasSniffing) disableSniffer();
-    int n = WiFi.scanNetworks();
-    if(wasSniffing) enableSniffer();
-
+    if(wasSniffing) disableSniffer(); // FIX: Scan করার আগে Sniffer বন্ধ
+    
+    int n = WiFi.scanNetworks(false, true); // async false, show hidden true
+    
+    if(wasSniffing) enableSniffer(); // Scan শেষে আবার চালু
+    
     String json = "{\"aps\":[";
     for(int i=0;i<n;i++){
       if(i) json += ",";
@@ -369,14 +406,12 @@ void setupWeb(){
         haveTarget    = true;
         captureActive = true;
         enableSniffer();
-        Serial.printf("[capture] started ch=%d\n", ch);
       } else {
         captureActive = false;
         disableSniffer();
         wifi_set_channel(AP_CHANNEL);
         delay(50);
         enableSniffer();
-        Serial.println("[capture] stopped");
       }
       r->send(200, "application/json", "{\"ok\":true}");
     });
@@ -453,20 +488,13 @@ void setup(){
                 ok, WiFi.softAPSSID().c_str(),
                 WiFi.softAPIP().toString().c_str(),
                 WiFi.softAPmacAddress().c_str(), AP_CHANNEL);
-  if(!ok){
-    Serial.println("[AP] softAP failed — retry");
-    delay(200);
-    WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, 4);
-  }
-
+  
   delay(600);
   setupWeb();
-  Serial.println("[HTTP] ready → http://192.168.4.1");
-
+  
   delay(400);
   enableSniffer();
   Serial.printf("[HEAP] free=%u\n", ESP.getFreeHeap());
-  Serial.println("[BOOT] done");
 }
 
 void loop(){
