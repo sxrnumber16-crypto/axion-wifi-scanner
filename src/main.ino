@@ -64,6 +64,7 @@ const char INDEX_HTML[] = R"rawliteral(
  button{background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:8px 14px;
         margin:3px;border-radius:6px;cursor:pointer;font-family:inherit}
  button:hover{background:#30363d}
+ button:disabled{opacity:0.5;cursor:not-allowed}
  .ok{color:#3fb950}.warn{color:#d29922}.err{color:#f85149}
  table{width:100%;border-collapse:collapse;margin-top:10px}
  th,td{border:1px solid #30363d;padding:6px;font-size:13px;text-align:left}
@@ -90,35 +91,69 @@ const char INDEX_HTML[] = R"rawliteral(
 async function scan(){
   const btn = document.getElementById('btnScan');
   btn.disabled = true;
-  log('Scanning... Please wait 5-10 seconds.');
+  log('Starting background scan (takes ~5s)...');
   
   try {
-    const r = await fetch('/api/scan');
-    if(!r.ok) throw new Error("HTTP error " + r.status);
+    // ১. স্ক্যান শুরু করুন
+    await fetch('/api/scan_start');
     
-    const j = await r.json();
-    const tb=document.querySelector('#aps tbody'); 
-    tb.innerHTML='';
+    let attempts = 0;
+    const interval = setInterval(async () => {
+      attempts++;
+      if(attempts > 20) { 
+        clearInterval(interval);
+        btn.disabled = false;
+        log('Scan timeout.', 'err');
+        return;
+      }
+      
+      try {
+        // ২. স্ট্যাটাস চেক করুন
+        const res = await fetch('/api/scan_status');
+        const text = await res.text();
+        
+        if(text === 'scanning') {
+          log('Scanning in progress...');
+          return;
+        }
+        
+        clearInterval(interval);
+        btn.disabled = false;
+        
+        if(text === 'failed') {
+          log('Scan failed.', 'err');
+          return;
+        }
+        
+        // ৩. ডাটা পার্স করুন
+        const j = JSON.parse(text);
+        const tb=document.querySelector('#aps tbody'); 
+        tb.innerHTML='';
+        
+        if(j.aps.length === 0) {
+          log('No APs found. Check 2.4GHz is enabled.', 'warn');
+        } else {
+          j.aps.forEach(a=>{
+            const tr=document.createElement('tr');
+            tr.innerHTML=`<td>${a.ssid||'(hidden)'}</td><td>${a.bssid}</td>
+              <td>${a.ch}</td><td>${a.rssi}</td>
+              <td>
+                <button onclick="startCapture('${a.bssid}',${a.ch})">Capture</button>
+                <button onclick="startDeauth('${a.bssid}',${a.ch})">Deauth</button>
+              </td>`;
+            tb.appendChild(tr);
+          });
+          log(`Found ${j.aps.length} APs`, 'ok');
+        }
+      } catch(e) {
+        // কানেকশন সাময়িক কাটলে রিট্রাই করবে
+        log('Poll error (retrying): ' + e.message, 'warn');
+      }
+    }, 1000); // প্রতি ১ সেকেন্ড পর চেক করবে
     
-    if(j.aps.length === 0) {
-      log('No APs found. Check if 2.4GHz is enabled.');
-    } else {
-      j.aps.forEach(a=>{
-        const tr=document.createElement('tr');
-        tr.innerHTML=`<td>${a.ssid||'(hidden)'}</td><td>${a.bssid}</td>
-          <td>${a.ch}</td><td>${a.rssi}</td>
-          <td>
-            <button onclick="startCapture('${a.bssid}',${a.ch})">Capture</button>
-            <button onclick="startDeauth('${a.bssid}',${a.ch})">Deauth</button>
-          </td>`;
-        tb.appendChild(tr);
-      });
-      log(`Found ${j.aps.length} APs`);
-    }
   } catch(e) {
-    log('Scan error: ' + e.message, 'err');
-  } finally {
     btn.disabled = false;
+    log('Start error: ' + e.message, 'err');
   }
 }
 
@@ -348,25 +383,43 @@ void setupWeb(){
     r->send(200, "text/html", INDEX_HTML);
   });
 
-  server.on("/api/scan", HTTP_GET, [](AsyncWebServerRequest* r){
-    bool wasSniffing = snifferRunning;
-    if(wasSniffing) disableSniffer(); // FIX: Scan করার আগে Sniffer বন্ধ
+  // ১. স্ক্যান শুরু করার এন্ডপয়েন্ট
+  server.on("/api/scan_start", HTTP_GET, [](AsyncWebServerRequest* r){
+    disableSniffer();
+    WiFi.scanDelete(); // আগের ডাটা মুছুন
+    WiFi.scanNetworks(true, true); // Async Scan শুরু
+    r->send(200, "text/plain", "started");
+  });
+
+  // ২. স্ক্যান স্ট্যাটাস চেক করার এন্ডপয়েন্ট
+  server.on("/api/scan_status", HTTP_GET, [](AsyncWebServerRequest* r){
+    int8_t n = WiFi.scanComplete();
     
-    int n = WiFi.scanNetworks(false, true); // async false, show hidden true
-    
-    if(wasSniffing) enableSniffer(); // Scan শেষে আবার চালু
-    
-    String json = "{\"aps\":[";
-    for(int i=0;i<n;i++){
-      if(i) json += ",";
-      json += "{\"ssid\":\""; json += jsonEscape(WiFi.SSID(i));
-      json += "\",\"bssid\":\""; json += WiFi.BSSIDstr(i);
-      json += "\",\"ch\":"; json += String(WiFi.channel(i));
-      json += ",\"rssi\":"; json += String(WiFi.RSSI(i));
-      json += "}";
+    if(n == WIFI_SCAN_RUNNING) {
+      r->send(200, "text/plain", "scanning");
+    } 
+    else if(n == WIFI_SCAN_FAILED) {
+      enableSniffer();
+      r->send(200, "text/plain", "failed");
+    } 
+    else {
+      // স্ক্যান শেষ, JSON তৈরি করুন
+      String json = "{\"aps\":[";
+      for(int i=0;i<n;i++){
+        if(i) json += ",";
+        json += "{\"ssid\":\""; json += jsonEscape(WiFi.SSID(i));
+        json += "\",\"bssid\":\""; json += WiFi.BSSIDstr(i);
+        json += "\",\"ch\":"; json += String(WiFi.channel(i));
+        json += ",\"rssi\":"; json += String(WiFi.RSSI(i));
+        json += "}";
+      }
+      json += "]}";
+      
+      WiFi.scanDelete(); // মেমরি ক্লিয়ার
+      enableSniffer();   // Sniffer আবার চালু
+      
+      r->send(200, "application/json", json);
     }
-    json += "]}";
-    r->send(200, "application/json", json);
   });
 
   server.on("/api/capture", HTTP_POST,
