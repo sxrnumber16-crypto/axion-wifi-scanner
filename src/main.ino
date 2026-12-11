@@ -31,7 +31,7 @@ unsigned long lastDeauth = 0;
 unsigned long lastBeacon = 0;
 unsigned long lastProbe  = 0;
 
-// ============ PCAP বাফার (লেজি-অ্যালোকেট, ১৬KB) ============
+// ============ PCAP বাফার ============
 #define PCAP_MAX 16384
 uint8_t* pcapBuf = nullptr;
 size_t   pcapLen = 0;
@@ -39,6 +39,20 @@ size_t   pcapLen = 0;
 // ============ POST body বাফার ============
 char   postBuf[512];
 size_t postPos = 0;
+
+// ============ ফরওয়ার্ড ডিক্লেয়ারেশন (FIX) ============
+void snifferCb(uint8_t* buf, uint16_t len);
+void enableSniffer();
+void disableSniffer();
+bool isEapol(const uint8_t* buf, uint16_t len, int* msgNum);
+void writePcapHeader();
+void writePcapPacket(const uint8_t* data, uint16_t len);
+void sendDeauth(uint8_t* bssid);
+void sendBeacon(const char* ssid);
+void sendProbe(const char* ssid);
+String jsonEscape(const String& s);
+bool collectPostBody(uint8_t* data, size_t len, size_t index, size_t total);
+void setupWeb();
 
 // ============ Embedded Web UI ============
 const char INDEX_HTML[] = R"rawliteral(
@@ -138,7 +152,7 @@ function log(m){
 </script></body></html>
 )rawliteral";
 
-// ============ Sniffer on/off (নিরাপদ) ============
+// ============ Sniffer on/off ============
 void enableSniffer(){
   if(snifferRunning) return;
   wifi_set_promiscuous_rx_cb(snifferCb);
@@ -300,7 +314,6 @@ void setupWeb(){
   });
 
   server.on("/api/scan", HTTP_GET, [](AsyncWebServerRequest* r){
-    // স্ক্যান করার সময় sniffer সাময়িক বন্ধ — WiFi.scanNetworks() নিজেই চ্যানেল হপ করে
     bool wasSniffing = snifferRunning;
     if(wasSniffing) disableSniffer();
     int n = WiFi.scanNetworks();
@@ -341,7 +354,6 @@ void setupWeb(){
         if(ch < 1 || ch > 14) ch = AP_CHANNEL;
         targetChannel = (uint8_t)ch;
 
-        // বাফার লেজি অ্যালোকেট
         if(!pcapBuf) pcapBuf = (uint8_t*)malloc(PCAP_MAX);
         if(!pcapBuf){
           r->send(500, "application/json", "{\"error\":\"malloc failed\"}");
@@ -351,7 +363,6 @@ void setupWeb(){
         pktCount = 0; eapolCount = 0;
         memset(eapolSeen, 0, sizeof(eapolSeen));
 
-        // চ্যানেল বদলানোর আগে sniffer বন্ধ
         disableSniffer();
         wifi_set_channel(ch);
         delay(80);
@@ -362,7 +373,6 @@ void setupWeb(){
       } else {
         captureActive = false;
         disableSniffer();
-        // AP-কে নিরাপদ চ্যানেলে ফিরিয়ে দিই
         wifi_set_channel(AP_CHANNEL);
         delay(50);
         enableSniffer();
@@ -436,9 +446,8 @@ void setup(){
   Serial.println("\n\n=== AXION TOOLKIT BOOT ===");
 
   WiFi.persistent(false);
-  WiFi.mode(WIFI_AP_STA);                     // promiscuous + softAP উভয়ের জন্য প্রয়োজন
+  WiFi.mode(WIFI_AP_STA);
 
-  // AP চ্যানেল এখানেই দিন — পরে wifi_set_channel() করলে AP ডিসরাপ্ট হয়
   bool ok = WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, 4);
   Serial.printf("[AP] ok=%d  ssid=%s  ip=%s  mac=%s  ch=%d\n",
                 ok, WiFi.softAPSSID().c_str(),
@@ -450,13 +459,12 @@ void setup(){
     WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, 4);
   }
 
-  delay(600);                                  // AP beacon স্থির হতে দিন
-
+  delay(600);
   setupWeb();
   Serial.println("[HTTP] ready → http://192.168.4.1");
 
   delay(400);
-  enableSniffer();                             // AP ওঠার পরে
+  enableSniffer();
   Serial.printf("[HEAP] free=%u\n", ESP.getFreeHeap());
   Serial.println("[BOOT] done");
 }
